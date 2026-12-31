@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OkGhumo Co-Pilot</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  body { font-family: Inter, system-ui, sans-serif; }
+  .view { display: none; }
+  .view.active { display: block; }
+  .sidebar a.active { background: rgba(255,255,255,.2); font-weight: 700; }
+</style>
+</head>
+<body class="bg-gray-100 text-gray-900">
+<div class="flex min-h-screen">
+  <aside class="hidden md:flex fixed left-0 top-0 h-full w-64 bg-red-700 text-white flex-col z-40">
+    <div class="p-5 border-b border-white/20">
+      <h1 class="text-xl font-bold">OkGhumo</h1>
+      <p class="text-xs opacity-80" id="userLabel">loading...</p>
+    </div>
+    <nav class="flex-1 overflow-y-auto p-3 space-y-1" id="nav"></nav>
+    <button onclick="logout()" class="m-3 rounded-xl bg-white/10 px-3 py-2 text-sm hover:bg-white/20 min-h-[44px]">Sign out</button>
+  </aside>
+  <main class="flex-1 md:ml-64 pb-20 md:pb-0">
+    <div class="max-w-6xl mx-auto p-4 md:p-6" id="content"></div>
+  </main>
+</div>
+<nav class="md:hidden fixed bottom-0 left-0 right-0 bg-white border-t flex overflow-x-auto z-40" id="bottomNav"></nav>
+
+<script>
+const API = '';
+const NAV = [
+  {href:'front', label:'Front desk'},
+  {href:'ledger', label:'Ledger'},
+  {href:'admin', label:'Admin review'},
+  {href:'ai', label:'AI Copilot'},
+  {href:'rag', label:'Knowledge base'},
+  {href:'overview', label:'Overview'},
+  {href:'inventory', label:'Inventory'},
+  {href:'settlements', label:'Settlements'},
+  {href:'humanreview', label:'Human review'},
+  {href:'customers', label:'Customers'},
+  {href:'settings', label:'Settings'},
+];
+let user = null;
+let currentView = 'front';
+let state = { activities:[], bookings:[], reviews:[], settlements:null, vendors:[], draft:null, key:'', text:'Kal 10 baje 4 log 16km rafting add kar do', messages:[], ragDocs:[], ragResult:null };
+
+async function api(path, opts={}) {
+  const r = await fetch(API+path, { credentials:'include', headers:{'Content-Type':'application/json', ...(opts.headers||{})}, ...opts });
+  if (!r.ok) throw new Error(await r.text() || r.statusText);
+  return r.json();
+}
+async function apiForm(path, form) {
+  const r = await fetch(API+path, { method:'POST', body:form, credentials:'include' });
+  if (!r.ok) throw new Error(await r.text() || r.statusText);
+  return r.json();
+}
+function money(p){ return '₹'+(p/100).toLocaleString('en-IN'); }
+function fmtDate(iso){ if(!iso) return ''; const d=new Date(iso+'T00:00:00'); const m=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']; return d.getDate()+' '+m[d.getMonth()]; }
+
+async function init() {
+  try {
+    let me; try { me = await api('/api/auth/me'); } catch(e){ me=null; }
+    if (!me || !me.user) {
+      await api('/api/auth/login', {method:'POST', body: JSON.stringify({username:'admin', password:'admin123'})});
+      me = await api('/api/auth/me');
+    }
+    user = me.user;
+  } catch(e) {
+    document.getElementById('content').innerHTML = '<div class="text-red-600">Login failed: '+e.message+'</div>';
+    return;
+  }
+  document.getElementById('userLabel').textContent = user.username+' · '+user.role;
+  renderNav();
+  await loadAll();
+  showView('front');
+  connectSSE();
+}
+
+function renderNav() {
+  const nav = document.getElementById('nav');
+  nav.innerHTML = NAV.map(n=>`<a href="#" onclick="showView('${n.href}');return false;" data-view="${n.href}" class="block rounded-xl px-3 py-2 text-sm hover:bg-white/10">${n.label}</a>`).join('');
+  const bn = document.getElementById('bottomNav');
+  bn.innerHTML = NAV.map(n=>`<a href="#" onclick="showView('${n.href}');return false;" class="flex-1 text-center text-xs py-2 px-1">${n.label}</a>`).join('');
+}
+
+async function loadAll() {
+  try {
+    const [a,b,r,s,v] = await Promise.all([
+      api('/api/activities?vendor_id=V_RISH_01'),
+      api('/api/bookings?vendor_id=V_RISH_01'),
+      api('/api/human-review?vendor_id=V_RISH_01'),
+      api('/api/settlements?vendor_id=V_RISH_01'),
+      api('/api/vendors'),
+    ]);
+    state.activities = a.activities||[];
+    state.bookings = b.bookings||[];
+    state.reviews = r.items||[];
+    state.settlements = s;
+    state.vendors = v.vendors||[];
+  } catch(e){ console.error(e); }
+}
+
+function showView(v) {
+  currentView = v;
+  document.querySelectorAll('#nav a').forEach(a=> a.classList.toggle('active', a.dataset.view===v));
+  renderContent();
+}
+
+function renderContent() {
+  const c = document.getElementById('content');
+  if (currentView==='front') c.innerHTML = renderFront();
+  else if (currentView==='ledger') c.innerHTML = renderLedger();
+  else if (currentView==='admin') c.innerHTML = renderAdmin();
+  else if (currentView==='ai') c.innerHTML = renderAI();
+  else if (currentView==='rag') c.innerHTML = renderRAG();
+  else if (currentView==='overview') c.innerHTML = renderOverview();
+  else if (currentView==='inventory') c.innerHTML = renderInventory();
+  else if (currentView==='settlements') c.innerHTML = renderSettlements();
+  else if (currentView==='humanreview') c.innerHTML = renderHumanReview();
+  else if (currentView==='customers') c.innerHTML = renderCustomers();
+  else if (currentView==='settings') c.innerHTML = renderSettings();
+  attachHandlers();
+}
+
+function renderFront() {
+  const act = state.activities.find(a=>a.activity_code==='RAFT_16KM') || state.activities[0];
+  const date = state.draft?.date || '';
+  const slot = state.draft?.slot_time || '';
+  const booked = act ? state.bookings.filter(b=>b.activity_code===act.activity_code && b.date===date && b.slot_time===slot && b.payment_status!=='rejected').reduce((n,b)=>n+b.pax_count,0) : 0;
+  const free = act ? act.max_slot_pax - booked : 0;
+  const seats = act ? Array.from({length:act.max_slot_pax},(_,i)=>i<booked) : [];
+  return `
+  <div class="space-y-4">
+    ${state.error?`<div class="text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg px-3 py-2">${state.error}</div>`:''}
+    <div class="bg-white rounded-2xl border p-5 shadow-sm">
+      <h2 class="text-lg font-bold mb-3">Front desk</h2>
+      <label class="block text-sm text-gray-500 mb-1">Booking likho</label>
+      <div class="flex gap-2">
+        <input id="textInput" value="${escapeHtml(state.text)}" class="flex-1 min-h-[44px] border rounded-xl px-3 text-sm focus:outline-none focus:ring-2 focus:ring-teal-600" />
+        <button onclick="checkBooking()" class="min-h-[44px] px-5 rounded-full bg-red-600 text-white text-sm font-medium">Check booking</button>
+      </div>
+      ${state.draft?`<p class="mt-2 text-sm text-gray-500">${state.draft.activity_code==='RAFT_16KM'?'16 km rafting':state.draft.activity_code}, ${fmtDate(state.draft.date)}, ${state.draft.slot_time} — Draft (Pending Confirmation)</p>`:''}
+      ${!state.draft && state.reply?`<p class="mt-2 text-sm text-teal-700">${state.reply}</p>`:''}
+    </div>
+    <div class="bg-white rounded-2xl border p-5 shadow-sm">
+      <div class="flex items-baseline justify-between mb-1">
+        <h3 class="font-bold">${act?(act.activity_code==='RAFT_16KM'?'16 km rafting':act.name):'Activity'}, ${fmtDate(date)||'—'}, ${slot||'—'}</h3>
+      </div>
+      <div class="text-red-600 font-bold text-xl mb-3">${free} of ${act?.max_slot_pax??0} seats free</div>
+      <div class="grid grid-cols-8 gap-2 mb-2 max-w-[280px]">
+        ${seats.map(b=>`<span class="w-4 h-4 rounded-full border-2 ${b?'bg-red-600 border-red-600':'bg-pink-100 border-pink-200'}"></span>`).join('')}
+      </div>
+      <p class="text-xs text-gray-500 mb-4">Red dots are booked.</p>
+      ${state.draft?`
+      <div class="border rounded-xl p-4 space-y-2 text-sm">
+        <div class="font-semibold mb-2">Booking Draft Summary</div>
+        <div class="flex justify-between"><span class="text-gray-500">Activity</span><b>${state.draft.activity_code==='RAFT_16KM'?'16 km rafting':state.draft.activity_code}</b></div>
+        <div class="flex justify-between"><span class="text-gray-500">Date & Slot</span><b>${fmtDate(state.draft.date)}, ${state.draft.slot_time}</b></div>
+        <div class="flex justify-between"><span class="text-gray-500">Guests</span><b>${state.draft.pax_count} pax</b></div>
+        <div class="flex justify-between"><span class="text-gray-500">GST</span><b>${money(state.draft.gst_paise||0)}</b></div>
+        <div class="flex justify-between"><span class="text-gray-500">Total</span><b>${money(state.draft.gross_amount_paise||0)}</b></div>
+        <button onclick="confirmBooking()" class="mt-3 w-full min-h-[44px] rounded-full bg-teal-600 text-white font-medium">Confirm booking</button>
+      </div>`:''}
+    </div>
+  </div>`;
+}
+
+function renderLedger() {
+  return `
+  <div class="bg-white rounded-2xl border p-5 shadow-sm">
+    <h2 class="text-lg font-bold mb-4">Live OkGhumo Ledger</h2>
+    <div class="grid grid-cols-2 gap-3 mb-5">
+      ${[['Today\'s Gross Sales', state.settlements?.gross_sales_paise??0],['GST (5%)', state.settlements?.gst_paise??0],['Vendor Commission', state.settlements?.agent_commission_paise??0],['Vendor Net', state.settlements?.net_vendor_payout_paise??0]].map(([l,v])=>`<div class="border rounded-xl p-3"><div class="text-xs text-gray-500">${l}</div><div class="text-lg font-bold">${money(Number(v))}</div></div>`).join('')}
+    </div>
+    <h3 class="font-semibold mb-2">Recent Bookings & Status</h3>
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead><tr class="text-left text-gray-500 border-b"><th class="py-2 pr-2">Booking ID</th><th class="py-2 pr-2">Activity</th><th class="py-2 pr-2">Date & Slot</th><th class="py-2 pr-2">Pax</th><th class="py-2 pr-2">Total</th><th class="py-2 pr-2">Net</th><th class="py-2">Status</th></tr></thead>
+        <tbody>
+          ${state.bookings.slice(0,20).map(b=>`<tr class="border-b last:border-0"><td class="py-2 pr-2 font-medium">${b.booking_id}</td><td class="py-2 pr-2">${b.activity_code==='RAFT_16KM'?'16 km rafting':b.activity_code}</td><td class="py-2 pr-2">${fmtDate(b.date)}, ${b.slot_time}</td><td class="py-2 pr-2">${b.pax_count} pax</td><td class="py-2 pr-2">${money(b.gross_amount_paise)}</td><td class="py-2 pr-2">${money(b.vendor_net_payout_paise)}</td><td class="py-2"><span class="px-2 py-0.5 rounded-full text-xs font-medium ${b.payment_status==='paid_upi'?'bg-green-100 text-green-700':b.payment_status==='rejected'?'bg-red-100 text-red-700':'bg-amber-100 text-amber-700'}">${b.payment_status==='paid_upi'?'Paid':b.payment_status==='rejected'?'Rejected':'Pending Proof'}</span></td></tr>`).join('')}
+          ${state.bookings.length===0?`<tr><td colspan="7" class="py-6 text-center text-gray-500">No bookings yet.</td></tr>`:''}
+        </tbody>
+      </table>
+    </div>
+  </div>`;
+}
+
+function renderAdmin() {
+  const pending = state.reviews.filter(r=>r.status==='open');
+  return `
+  <div class="space-y-4">
+    <div class="bg-white rounded-2xl border p-5 shadow-sm">
+      <div class="flex items-center justify-between mb-3">
+        <h2 class="text-lg font-bold">Admin review</h2>
+        ${pending.length>0?`<span class="w-6 h-6 rounded-full bg-red-600 text-white text-xs flex items-center justify-center font-bold">${pending.length}</span>`:''}
+      </div>
+      <div class="text-sm font-semibold text-gray-500 mb-2">Pending Verification</div>
+      ${pending.length===0?'<p class="text-sm text-gray-500">No pending reviews.</p>':''}
+      ${pending.slice(0,5).map(r=>{
+        const b = state.bookings.find(x=>x.booking_id===r.booking_id);
+        return `<div class="border rounded-xl p-3 mb-3">
+          <div class="font-semibold">${r.booking_id} — ${b?(b.activity_code==='RAFT_16KM'?'16 km rafting':b.activity_code):'Booking'}</div>
+          <div class="text-xs text-gray-500 mt-1">${b?`${b.pax_count} pax • ${money(b.gross_amount_paise)} • Slot: ${fmtDate(b.date)}, ${b.slot_time}`:r.message}</div>
+          <div class="flex gap-2 mt-3">
+            <button onclick="approveBooking('${r.booking_id}')" class="flex-1 min-h-[36px] rounded-full bg-teal-600 text-white text-sm font-medium">Approve</button>
+            <button onclick="rejectBooking('${r.booking_id}')" class="flex-1 min-h-[36px] rounded-full border bg-white text-gray-900 text-sm font-medium">Reject</button>
+          </div>
+        </div>`;
+      }).join('')}
+    </div>
+    <div class="bg-white rounded-2xl border p-5 shadow-sm">
+      <h2 class="text-lg font-bold mb-3">Vendor Chat Assistant</h2>
+      <div class="space-y-3 mb-4 max-h-64 overflow-y-auto" id="chatBox">
+        ${state.messages.map(m=>`<div class="${m.role==='user'?'bg-green-100 rounded-2xl rounded-tl-sm px-3 py-2 text-sm max-w-[90%]':'bg-white border rounded-2xl rounded-tr-sm px-3 py-2 text-sm max-w-[90%] ml-auto'}">${m.content}</div>`).join('')}
+      </div>
+      <div class="flex gap-2">
+        <input id="chatInput" placeholder="Hinglish message likho..." class="flex-1 min-h-[44px] border rounded-xl px-3 text-sm" />
+        <button onclick="sendChat()" class="w-11 h-11 rounded-full bg-teal-600 text-white flex items-center justify-center">🎤</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderAI() {
+  return `
+  <div class="space-y-4">
+    <div class="flex items-center justify-between">
+      <h1 class="text-2xl font-bold">AI Copilot & Agents</h1>
+      <button onclick="checkProviders()" class="text-sm bg-blue-600 text-white rounded-xl px-3 py-2 min-h-[44px]">Check providers</button>
+    </div>
+    ${state.providerStatus?`<div class="text-sm bg-gray-100 rounded-xl p-3">Providers: ${(state.providerStatus.providers||[]).join(', ')||'none'} ${state.providerStatus.available?'(available)':'(unavailable)'}</div>`:''}
+    ${state.aiError?`<div class="text-sm text-red-600 bg-red-50 rounded-xl p-3">${state.aiError}</div>`:''}
+    <div class="bg-white rounded-2xl border p-4 shadow-sm space-y-3">
+      <div class="max-h-96 overflow-y-auto space-y-2" id="aiBox">
+        ${state.aiMessages.length===0?'<p class="text-sm text-gray-500">Ask anything: approve payments, cancel slots, check settlements, search knowledge base...</p>':''}
+        ${state.aiMessages.map(m=>`<div class="rounded-xl p-3 text-sm ${m.role==='user'?'bg-blue-50 ml-8':'bg-gray-50 mr-8'}"><div class="font-semibold text-xs mb-1">${m.role}</div><div class="whitespace-pre-wrap">${escapeHtml(m.content)}</div>${m.steps&&m.steps.length?`<details class="mt-2 text-xs"><summary class="cursor-pointer text-gray-500">Agent steps (${m.steps.length})</summary><pre class="mt-1 bg-gray-100 p-2 rounded overflow-x-auto">${escapeHtml(JSON.stringify(m.steps,null,2))}</pre></details>`:''}</div>`).join('')}
+        ${state.aiLoading?'<p class="text-sm text-gray-500">Thinking...</p>':''}
+      </div>
+      <div class="flex gap-2">
+        <input id="aiInput" placeholder="Ask the AI agent..." class="flex-1 border rounded-xl px-3 py-2 min-h-[44px]" />
+        <button onclick="sendAI()" class="bg-red-600 text-white rounded-xl px-4 py-2 min-h-[44px]">Send</button>
+      </div>
+      <div id="micArea"></div>
+    </div>
+  </div>`;
+}
+
+function renderRAG() {
+  return `
+  <div class="space-y-4">
+    <h1 class="text-2xl font-bold">Knowledge Base (RAG)</h1>
+    ${state.ragError?`<div class="text-sm text-red-600 bg-red-50 rounded-xl p-3">${state.ragError}</div>`:''}
+    <div class="bg-white rounded-2xl border p-4 shadow-sm space-y-3">
+      <h2 class="font-semibold">Ingest document</h2>
+      <input id="ragTitle" placeholder="Title" class="w-full border rounded-xl px-3 py-2" value="${escapeHtml(state.ragTitle||'')}" />
+      <textarea id="ragContent" placeholder="Paste text content..." rows="6" class="w-full border rounded-xl px-3 py-2">${escapeHtml(state.ragContent||'')}</textarea>
+      <button onclick="ingestRAG()" class="bg-blue-600 text-white rounded-xl px-4 py-2 min-h-[44px]">Ingest</button>
+    </div>
+    <div class="bg-white rounded-2xl border p-4 shadow-sm space-y-3">
+      <h2 class="font-semibold">Query</h2>
+      <div class="flex gap-2">
+        <input id="ragQuery" placeholder="Ask the knowledge base..." class="flex-1 border rounded-xl px-3 py-2" value="${escapeHtml(state.ragQuery||'')}" />
+        <button onclick="searchRAG()" class="bg-green-600 text-white rounded-xl px-4 py-2 min-h-[44px]">Search</button>
+      </div>
+      ${state.ragResult?`<div class="space-y-2"><div class="bg-gray-50 rounded-xl p-3 text-sm whitespace-pre-wrap">${escapeHtml(state.ragResult.answer)}</div><div class="text-xs text-gray-500">Provider: ${state.ragResult.provider||''}</div><details class="text-xs"><summary class="cursor-pointer">Sources (${state.ragResult.hits?.length||0})</summary><ul class="mt-2 space-y-1">${(state.ragResult.hits||[]).map(h=>`<li class="bg-gray-100 p-2 rounded">${escapeHtml(h.title)} (score ${h.score}): ${escapeHtml((h.content||'').slice(0,200))}...</li>`).join('')}</ul></details></div>`:''}
+    </div>
+    <div class="bg-white rounded-2xl border p-4 shadow-sm">
+      <h2 class="font-semibold mb-2">Documents (${state.ragDocs.length})</h2>
+      <ul class="space-y-2">
+        ${state.ragDocs.map(d=>`<li class="flex items-center justify-between border rounded-xl px-3 py-2"><span class="text-sm">${escapeHtml(d.title)} <span class="text-xs text-gray-500">(${d.doc_id})</span></span><button onclick="deleteRAG('${d.doc_id}')" class="text-xs text-red-600">Delete</button></li>`).join('')}
+        ${state.ragDocs.length===0?'<p class="text-sm text-gray-500">No documents yet.</p>':''}
+      </ul>
+    </div>
+  </div>`;
+}
+
+function renderOverview() {
+  const b = state.bookings;
+  return `
+  <div class="space-y-4">
+    <h1 class="text-2xl font-bold">Overview</h1>
+    <div class="grid grid-cols-2 md:grid-cols-4 gap-3">
+      <div class="bg-white rounded-2xl border p-4"><div class="text-xs text-gray-500">Total bookings</div><div class="text-2xl font-bold">${b.length}</div></div>
+      <div class="bg-white rounded-2xl border p-4"><div class="text-xs text-gray-500">Revenue</div><div class="text-2xl font-bold">${money(b.reduce((n,x)=>n+x.gross_amount_paise,0))}</div></div>
+      <div class="bg-white rounded-2xl border p-4"><div class="text-xs text-gray-500">Open reviews</div><div class="text-2xl font-bold">${state.reviews.filter(r=>r.status==='open').length}</div></div>
+      <div class="bg-white rounded-2xl border p-4"><div class="text-xs text-gray-500">Vendors</div><div class="text-2xl font-bold">${state.vendors.length}</div></div>
+    </div>
+    <div class="bg-white rounded-2xl border p-4">
+      <h2 class="font-semibold mb-2">Vendors</h2>
+      <ul class="space-y-1">${state.vendors.map(v=>`<li class="text-sm">${v.vendor_id} — ${v.name} (${v.status})</li>`).join('')||'<li class="text-sm text-gray-500">None</li>'}</ul>
+    </div>
+  </div>`;
+}
+
+function renderInventory() {
+  return `
+  <div class="space-y-4">
+    <h1 class="text-2xl font-bold">Inventory / Activities</h1>
+    <div class="bg-white rounded-2xl border p-4">
+      <ul class="space-y-2">
+        ${state.activities.map(a=>`<li class="border rounded-xl p-3"><div class="font-semibold">${a.activity_code} — ${a.name}</div><div class="text-xs text-gray-500">Max ${a.max_slot_pax} pax/slot • MRP ${money(a.mrp_paise)} • Discounted ${money(a.discounted_paise)} • B2B ${money(a.b2b_paise)} • Slots: ${(a.slots||[]).join(', ')}</div><div class="text-xs text-gray-500">Pickup: ${a.pickup_location} • Spot: ${a.spot_location}</div></li>`).join('')||'<li class="text-sm text-gray-500">No activities</li>'}
+      </ul>
+    </div>
+  </div>`;
+}
+
+function renderSettlements() {
+  const s = state.settlements||{};
+  return `
+  <div class="space-y-4">
+    <h1 class="text-2xl font-bold">Settlements</h1>
+    <div class="bg-white rounded-2xl border p-4">
+      <div class="grid grid-cols-2 gap-3">
+        ${Object.entries(s).filter(([k])=>k.endsWith('_paise')||k.endsWith('_count')).map(([k,v])=>`<div class="border rounded-xl p-3"><div class="text-xs text-gray-500">${k}</div><div class="font-bold">${typeof v==='number'&&k.endsWith('_paise')?money(v):v}</div></div>`).join('')}
+      </div>
+    </div>
+  </div>`;
+}
+
+function renderHumanReview() {
+  return `
+  <div class="space-y-4">
+    <h1 class="text-2xl font-bold">Human Review</h1>
+    <div class="bg-white rounded-2xl border p-4">
+      <ul class="space-y-2">
+        ${state.reviews.map(r=>`<li class="border rounded-xl p-3"><div class="font-semibold">${r.review_id} — ${r.category} (${r.status})</div><div class="text-xs text-gray-500">${escapeHtml(r.message||'')} ${r.booking_id?'• '+r.booking_id:''}</div>${r.status==='open'?`<button onclick="resolveReview('${r.review_id}')" class="mt-2 text-xs bg-green-600 text-white rounded px-2 py-1">Resolve</button>`:''}</li>`).join('')||'<li class="text-sm text-gray-500">No reviews</li>'}
+      </ul>
+    </div>
+  </div>`;
+}
+
+function renderCustomers() {
+  return `
+  <div class="space-y-4">
+    <h1 class="text-2xl font-bold">Customers</h1>
+    <div class="bg-white rounded-2xl border p-4">
+      <p class="text-sm text-gray-500">Customer profiles are created on booking. Search by phone via API.</p>
+      <div class="flex gap-2 mt-2">
+        <input id="custPhone" placeholder="Phone" class="border rounded-xl px-3 py-2" />
+        <button onclick="lookupCustomer()" class="bg-blue-600 text-white rounded-xl px-4 py-2">Lookup</button>
+      </div>
+      <div id="custResult" class="mt-3 text-sm"></div>
+    </div>
+  </div>`;
+}
+
+function renderSettings() {
+  return `
+  <div class="space-y-4">
+    <h1 class="text-2xl font-bold">Settings</h1>
+    <div class="bg-white rounded-2xl border p-4 space-y-2">
+      <p class="text-sm text-gray-500">Transcription provider and model. Admin only.</p>
+      <button onclick="loadSettings()" class="bg-gray-200 rounded-xl px-3 py-2 text-sm">Load settings</button>
+      <div id="settingsBox" class="text-sm"></div>
+    </div>
+  </div>`;
+}
+
+function escapeHtml(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+// ---------- actions ----------
+async function checkBooking() {
+  state.text = document.getElementById('textInput').value;
+  state.error = '';
+  state.loading = true;
+  renderContent();
+  try {
+    const d = await api('/api/copilot/text', {method:'POST', body: JSON.stringify({message: state.text, vendor_id:'V_RISH_01'})});
+    state.draft = d.data || null;
+    state.reply = d.reply_hinglish || '';
+    state.key = 'idem-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+  } catch(e){ state.error = e.message; }
+  state.loading = false;
+  renderContent();
+}
+
+async function confirmBooking() {
+  if (!state.draft) return;
+  try {
+    const d = await api('/api/bookings/confirm', {method:'POST', body: JSON.stringify({draft: {...state.draft, vendor_id:'V_RISH_01'}, idempotency_key: state.key})});
+    state.reply = 'Saved '+d.booking.booking_id+'. Payment proof pending.';
+    state.draft = null;
+    await loadAll(); renderContent();
+  } catch(e){ state.error = e.message; renderContent(); }
+}
+
+async function approveBooking(id) {
+  try { const f=new FormData(); f.append('action','approve'); await apiForm('/api/bookings/'+id+'/verify-payment', f); await loadAll(); renderContent(); }
+  catch(e){ alert(e.message); }
+}
+async function rejectBooking(id) {
+  try { const f=new FormData(); f.append('action','reject'); await apiForm('/api/bookings/'+id+'/verify-payment', f); await loadAll(); renderContent(); }
+  catch(e){ alert(e.message); }
+}
+
+async function sendChat() {
+  const inp = document.getElementById('chatInput');
+  const m = inp.value.trim(); if(!m) return;
+  state.messages.push({role:'user', content:m}); inp.value=''; renderContent();
+  try {
+    const r = await api('/api/copilot/text', {method:'POST', body: JSON.stringify({message:m, vendor_id:'V_RISH_01'})});
+    state.messages.push({role:'assistant', content: r.reply_hinglish||JSON.stringify(r)});
+  } catch(e){ state.messages.push({role:'assistant', content:'Error: '+e.message}); }
+  renderContent();
+}
+
+// AI
+state.aiMessages = []; state.aiLoading=false; state.aiError=''; state.providerStatus=null;
+async function checkProviders() { try { state.providerStatus = await api('/api/ai/status'); } catch(e){ state.aiError=e.message; } renderContent(); }
+async function sendAI() {
+  const inp = document.getElementById('aiInput'); const m = inp.value.trim(); if(!m) return;
+  state.aiMessages.push({role:'user', content:m}); inp.value=''; state.aiLoading=true; renderContent();
+  try {
+    const r = await api('/api/ai/chat', {method:'POST', body: JSON.stringify({message:m, vendor_id:'V_RISH_01'})});
+    state.aiMessages.push({role:'assistant', content: r.reply||JSON.stringify(r), steps: r.steps});
+  } catch(e){ state.aiError=e.message; }
+  state.aiLoading=false; renderContent();
+}
+
+// RAG
+state.ragDocs=[]; state.ragResult=null; state.ragError=''; state.ragTitle=''; state.ragContent=''; state.ragQuery='';
+async function loadRAG() { try { const r = await api('/api/rag/documents'); state.ragDocs = r.documents||[]; } catch(e){ state.ragError=e.message; } }
+async function ingestRAG() {
+  state.ragTitle = document.getElementById('ragTitle').value;
+  state.ragContent = document.getElementById('ragContent').value;
+  try { await api('/api/rag/ingest', {method:'POST', body: JSON.stringify({title: state.ragTitle||'Untitled', content: state.ragContent})}); state.ragTitle=''; state.ragContent=''; await loadRAG(); }
+  catch(e){ state.ragError=e.message; }
+  renderContent();
+}
+async function searchRAG() {
+  state.ragQuery = document.getElementById('ragQuery').value;
+  try { state.ragResult = await api('/api/rag/query', {method:'POST', body: JSON.stringify({query: state.ragQuery, top_k:5})}); }
+  catch(e){ state.ragError=e.message; }
+  renderContent();
+}
+async function deleteRAG(id) {
+  try { await api('/api/rag/documents/'+id, {method:'DELETE'}); await loadRAG(); renderContent(); }
+  catch(e){ state.ragError=e.message; renderContent(); }
+}
+
+async function lookupCustomer() {
+  const phone = document.getElementById('custPhone').value.trim();
+  if(!phone) return;
+  try {
+    const r = await api('/api/customers/'+encodeURIComponent(phone));
+    document.getElementById('custResult').innerHTML = '<pre>'+escapeHtml(JSON.stringify(r,null,2))+'</pre>';
+  } catch(e){ document.getElementById('custResult').textContent = e.message; }
+}
+async function loadSettings() {
+  try {
+    const s = await api('/api/settings');
+    document.getElementById('settingsBox').innerHTML = '<pre>'+escapeHtml(JSON.stringify(s,null,2))+'</pre>';
+  } catch(e){ document.getElementById('settingsBox').textContent = e.message; }
+}
+async function resolveReview(id) {
+  try { await api('/api/human-review/'+id+'/resolve', {method:'POST'}); await loadAll(); renderContent(); }
+  catch(e){ alert(e.message); }
+}
+
+function attachHandlers() {
+  // mic recorder in AI view
+  if (currentView==='ai') {
+    const area = document.getElementById('micArea');
+    if (area && !area.dataset.init) {
+      area.dataset.init = '1';
+      area.innerHTML = '<button id="recBtn" class="bg-red-600 text-white rounded-full px-4 py-2 min-h-[44px]">Record</button><span id="recStatus" class="ml-2 text-sm"></span><audio id="playback" controls class="w-full mt-2 hidden"></audio>';
+      let mediaRecorder=null, chunks=[], timer=null, seconds=0;
+      const btn=document.getElementById('recBtn'), status=document.getElementById('recStatus'), audio=document.getElementById('playback');
+      btn.onclick = async () => {
+        if (!mediaRecorder || mediaRecorder.state==='inactive') {
+          try {
+            const stream = await navigator.mediaDevices.getUserMedia({audio:true});
+            const mime = ['audio/webm;codecs=opus','audio/webm','audio/mp4'].find(t=>MediaRecorder.isTypeSupported(t))||'';
+            mediaRecorder = new MediaRecorder(stream, mime?{mimeType:mime}:undefined);
+            chunks=[];
+            mediaRecorder.ondataavailable = e=>{ if(e.data.size>0) chunks.push(e.data); };
+            mediaRecorder.onstop = async () => {
+              const blob = new Blob(chunks, {type: mediaRecorder.mimeType||'audio/webm'});
+              audio.src = URL.createObjectURL(blob); audio.classList.remove('hidden');
+              stream.getTracks().forEach(t=>t.stop());
+              // send
+              const fd = new FormData(); fd.append('audio', blob, 'note.webm');
+              try {
+                const r = await apiForm('/api/ai/voice', fd);
+                state.aiMessages.push({role:'user', content:'[voice] '+ (r.transcript||'')});
+                state.aiMessages.push({role:'assistant', content: r.reply||JSON.stringify(r), steps: r.steps});
+              } catch(e){ state.aiError=e.message; }
+              state.aiLoading=false; renderContent();
+            };
+            mediaRecorder.start();
+            btn.textContent='Stop (0s)';
+            seconds=0;
+            timer = setInterval(()=>{ seconds++; btn.textContent='Stop ('+seconds+'s)'; },1000);
+          } catch(e){ document.getElementById('recStatus').textContent='Mic permission blocked. Use text.'; }
+        } else {
+          mediaRecorder.stop();
+          clearInterval(timer);
+          btn.textContent='Record';
+          state.aiLoading=true; renderContent();
+        }
+      };
+    }
+  }
+  if (currentView==='rag') { loadRAG().then(()=>renderContent()); }
+}
+
+function connectSSE() {
+  try {
+    const es = new EventSource('/api/stream/events', {withCredentials:true});
+    es.onmessage = async () => { await loadAll(); if (currentView==='front'||currentView==='ledger'||currentView==='admin'||currentView==='overview'||currentView==='settlements'||currentView==='humanreview') renderContent(); };
+    es.onerror = ()=>{};
+  } catch(e){}
+}
+
+function logout() { fetch('/api/auth/logout',{method:'POST',credentials:'include'}).then(()=>location.reload()); }
+
+window.addEventListener('load', init);
+</script>
+</body>
+</html>
