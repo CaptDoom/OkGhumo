@@ -34,19 +34,49 @@ def transcribe_audio_bytes(filename: str, content: bytes) -> str:
             f = io.BytesIO(content)
             f.name = filename or "audio.webm"
             resp = client.audio.transcriptions.create(
-                model="whisper-1",
+                model=os.getenv("OPENAI_TRANSCRIBE_MODEL", "whisper-1"),
                 file=f,
                 prompt="Hinglish adventure activity vendor voice note: rafting, bungee, bookings, settlement",
             )
-            return resp.text
-        except Exception:
-            pass
+            text = getattr(resp, "text", "") or ""
+            if text.strip():
+                return text
+        except Exception as e:
+            print("transcription error", e)
     if demo_mode:
+        # visibly labelled fallback; never silent
         return "Bhai kal 10 baje 4 log 16km rafting ke add kar do, payment screenshot bhej raha hoon"
     return ""
 
 
-def _detect_activity(text: str) -> Optional[str]:
+def _detect_activity(text: str, vendor_id: Optional[str] = None) -> Optional[str]:
+    low = text.lower()
+    try:
+        from .db import list_activities
+        acts = list_activities(vendor_id) if vendor_id else list_activities()
+    except Exception:
+        acts = []
+    best = None
+    best_score = 0
+    for a in acts:
+        code = (a.get("activity_code") or "").lower()
+        title = (a.get("name") or a.get("title") or "").lower()
+        score = 0
+        # code parts
+        for part in code.replace("_", " ").split():
+            if len(part) >= 2 and part in low:
+                score += 3
+        # title words
+        for word in title.split():
+            w = word.strip("().,")
+            if len(w) > 3 and w in low:
+                score += 1
+        if score > best_score:
+            best_score = score
+            best = a["activity_code"]
+    if best and best_score > 0:
+        return best
+    # hardcoded fallback for legacy codes
     low = text.lower()
     if "16km" in low or "16 km" in low or "shivpuri" in low:
         return "RAFT_16KM"
@@ -61,9 +91,25 @@ def _detect_activity(text: str) -> Optional[str]:
     return None
 
 
+NUMBER_WORDS = {
+    "ek": 1, "do": 2, "teen": 3, "char": 4, "chaar": 4, "paanch": 5, "panch": 5,
+    "chhe": 6, "che": 6, "saat": 7, "aath": 8, "nau": 9, "das": 10, "gyarah": 11,
+    "barah": 12, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+}
+
 def _detect_pax(text: str) -> Optional[int]:
-    m = re.search(r"(\d+)\s*(log|pax|people|person|logon|aadmi)", text.lower())
+    low = text.lower()
+    m = re.search(r"(\d+)\s*(log|pax|people|person|logon|aadmi|guests?)", low)
     if m:
+        return int(m.group(1))
+    # number words followed by log/people
+    for w, n in NUMBER_WORDS.items():
+        if re.search(r"\b" + w + r"\b\s*(log|pax|people|person|logon|aadmi|guests?)", low):
+            return n
+    # bare leading number
+    m = re.search(r"\b(\d+)\b", low)
+    if m and ("log" in low or "pax" in low or "people" in low):
         return int(m.group(1))
     return None
 
@@ -74,18 +120,26 @@ def _detect_slot(text: str) -> Optional[str]:
     if m:
         h = int(m.group(1))
         mm = m.group(2)
+        if ("shaam" in low or "evening" in low or "raat" in low or "night" in low) and h < 12:
+            h += 12
         return f"{h:02d}:{mm}"
     m = re.search(r"(\d{1,2})\s*baje", low)
     if m:
         h = int(m.group(1))
-        if h == 6:
-            return "18:00"
+        if "shaam" in low or "evening" in low or "raat" in low or "night" in low:
+            if h < 12:
+                h += 12
+        elif "dopahar" in low or "afternoon" in low:
+            if h < 12:
+                h += 12
         return f"{h:02d}:00"
     return None
 
 
 def _detect_date(text: str) -> Optional[str]:
     low = text.lower()
+    if "parso" in low or "day after tomorrow" in low:
+        return "parso"
     if "kal" in low or "tomorrow" in low:
         return "tomorrow"
     if "aaj" in low or "today" in low:
@@ -127,8 +181,34 @@ def _detect_agent(text: str) -> str:
 
 MEDICAL_KEYWORDS = ["medical", "heart", "blood pressure", "bp", "asthma", "pregnant", "injury", "doctor", "medicine"]
 
+_CONV_STATE = {}
+_PENDING_ADMIN = {}
 
-def parse_hinglish_deterministic(text: str) -> ExtractedCommand:
+def _merge_state(vendor_id, cmd):
+    prev = _CONV_STATE.get(vendor_id or "") or {}
+    if cmd.intent == VendorIntent.CREATE_BOOKING and prev.get("intent") == VendorIntent.CREATE_BOOKING:
+        if cmd.activity_code is None:
+            cmd.activity_code = prev.get("activity_code")
+        if cmd.pax_count is None:
+            cmd.pax_count = prev.get("pax_count")
+        if cmd.date_label is None:
+            cmd.date_label = prev.get("date_label")
+        if cmd.slot_time is None:
+            cmd.slot_time = prev.get("slot_time")
+    return cmd
+
+def _store_state(vendor_id, cmd):
+    _CONV_STATE[vendor_id or ""] = {
+        "intent": cmd.intent,
+        "activity_code": cmd.activity_code,
+        "pax_count": cmd.pax_count,
+        "date_label": cmd.date_label,
+        "slot_time": cmd.slot_time,
+        "agent_name": cmd.agent_name,
+    }
+
+
+def parse_hinglish_deterministic(text: str, vendor_id: Optional[str] = None) -> ExtractedCommand:
     low = text.lower()
     if any(k in low for k in MEDICAL_KEYWORDS):
         return ExtractedCommand(
@@ -156,7 +236,7 @@ def parse_hinglish_deterministic(text: str) -> ExtractedCommand:
     if "cancel" in low and ("slot" in low or "weather" in low or "river" in low):
         return ExtractedCommand(
             intent=VendorIntent.CANCEL_SLOT_ALERT,
-            activity_code=_detect_activity(text),
+            activity_code=_detect_activity(text, vendor_id),
             date_label=_detect_date(text),
             slot_time=_detect_slot(text),
             confidence=0.85,
@@ -166,7 +246,7 @@ def parse_hinglish_deterministic(text: str) -> ExtractedCommand:
     if any(k in low for k in slot_kws):
         return ExtractedCommand(
             intent=VendorIntent.CHECK_SLOTS,
-            activity_code=_detect_activity(text),
+            activity_code=_detect_activity(text, vendor_id),
             date_label=_detect_date(text),
             confidence=0.85,
             raw_hinglish=text,
@@ -175,7 +255,7 @@ def parse_hinglish_deterministic(text: str) -> ExtractedCommand:
     if any(k in low for k in booking_kws):
         return ExtractedCommand(
             intent=VendorIntent.CREATE_BOOKING,
-            activity_code=_detect_activity(text),
+            activity_code=_detect_activity(text, vendor_id),
             pax_count=_detect_pax(text),
             date_label=_detect_date(text),
             slot_time=_detect_slot(text),
@@ -198,10 +278,12 @@ def _enqueue_review(vendor_id, booking_id, category, message):
 
 
 def handle_vendor_command(vendor_id: str, text: str) -> CopilotResponse:
-    cmd = parse_hinglish_deterministic(text)
+    cmd = parse_hinglish_deterministic(text, vendor_id)
+    cmd = _merge_state(vendor_id, cmd)
     intent = cmd.intent
 
     if any(k in text.lower() for k in MEDICAL_KEYWORDS):
+        _CONV_STATE.pop(vendor_id or "", None)
         _enqueue_review(vendor_id, None, "medical_edge_case", text)
         return CopilotResponse(
             transcript=text,
@@ -251,6 +333,7 @@ def handle_vendor_command(vendor_id: str, text: str) -> CopilotResponse:
         )
 
     if intent == VendorIntent.CREATE_BOOKING:
+        _store_state(vendor_id, cmd)
         ok, msg, computed = validate_booking_command(cmd, vendor_id)
         if not ok:
             return CopilotResponse(
@@ -312,6 +395,16 @@ def handle_vendor_command(vendor_id: str, text: str) -> CopilotResponse:
                 reply_hinglish=msg,
                 data=booking,
             )
+        creds = bool(os.getenv("VIDEO_API_KEY") or os.getenv("TWILIO_ACCOUNT_SID") or os.getenv("SENDGRID_API_KEY"))
+        if not creds:
+            payload = {"booking": booking, "video_url": None, "queued": True}
+            return CopilotResponse(
+                transcript=text,
+                intent=intent,
+                status="queued",
+                reply_hinglish=f"Video queued (not sent) for {bid}. No provider credentials configured.",
+                data=payload,
+            )
         update_booking(bid, video_sent=True)
         booking = get_booking(bid)
         act = get_activity(booking["activity_code"]) if booking else None
@@ -347,6 +440,60 @@ def handle_vendor_command(vendor_id: str, text: str) -> CopilotResponse:
 
 def handle_admin_command(text: str) -> CopilotResponse:
     t = text.lower()
+    _PENDING_ADMIN = globals().setdefault("_PENDING_ADMIN", {})
+    # confirmation step
+    if any(w in t for w in ["confirm", "haan", "yes", "kar do"]):
+        pend = _PENDING_ADMIN.pop("admin", None)
+        if pend:
+            action = pend["action"]
+            bid = pend["booking_id"]
+            b = get_booking(bid)
+            if action == "approve":
+                if b:
+                    update_booking(bid, payment_status="paid_upi", needs_review=False,
+                                   advance_paid_paise=b["gross_amount_paise"], balance_due_paise=0)
+                    resolve_reviews_for_booking(bid)
+                return CopilotResponse(
+                    transcript=text,
+                    intent=VendorIntent.UNKNOWN,
+                    status="confirmed",
+                    reply_hinglish=f"Admin verified: {bid} payment approved (paid_upi).",
+                    data=get_booking(bid),
+                )
+            if action == "reject":
+                if b:
+                    update_booking(bid, payment_status="rejected", needs_review=True)
+                    _enqueue_review(b["vendor_id"], bid, "payment_proof", f"Payment rejected for {bid}")
+                return CopilotResponse(
+                    transcript=text,
+                    intent=VendorIntent.UNKNOWN,
+                    status="confirmed",
+                    reply_hinglish=f"Admin rejected: {bid} payment marked rejected.",
+                    data=get_booking(bid),
+                )
+            if action == "cancel_slot":
+                act_code = pend.get("activity_code")
+                slot = pend.get("slot_time")
+                d = pend.get("date")
+                affected = [x["booking_id"] for x in list_bookings()
+                            if x["activity_code"] == act_code and x["date"] == d and (slot is None or x["slot_time"] == slot)]
+                for x in affected:
+                    update_booking(x, needs_review=True)
+                _enqueue_review("admin", None, "weather_reschedule", f"Slot cancelled: {act_code} {slot} on {d}. Affected: {affected}")
+                return CopilotResponse(
+                    transcript=text,
+                    intent=VendorIntent.UNKNOWN,
+                    status="confirmed",
+                    reply_hinglish=f"Slot cancelled: {len(affected)} bookings flagged.",
+                    data={"affected_bookings": affected},
+                )
+        return CopilotResponse(
+            transcript=text,
+            intent=VendorIntent.UNKNOWN,
+            status="blocked",
+            reply_hinglish="No pending action to confirm.",
+            data=None,
+        )
     bookings = list_bookings()
     if "reject" in t:
         m = re.search(r"okg-\d+", t)
@@ -354,14 +501,13 @@ def handle_admin_command(text: str) -> CopilotResponse:
             bid = m.group(0).upper()
             booking = get_booking(bid)
             if booking:
-                update_booking(bid, payment_status="rejected", needs_review=True)
-                _enqueue_review(booking["vendor_id"], bid, "payment_proof", f"Payment rejected for {bid}")
+                _PENDING_ADMIN["admin"] = {"action": "reject", "booking_id": bid}
                 return CopilotResponse(
                     transcript=text,
                     intent=VendorIntent.UNKNOWN,
-                    status="confirmed",
-                    reply_hinglish=f"Admin rejected: {bid} payment marked rejected. Seats released.",
-                    data=get_booking(bid),
+                    status="needs_confirm",
+                    reply_hinglish=f"Confirm reject payment for {bid}? Say 'confirm' or 'haan kar do'.",
+                    data={"action": "reject", "booking_id": bid},
                 )
         return CopilotResponse(
             transcript=text,
@@ -376,15 +522,13 @@ def handle_admin_command(text: str) -> CopilotResponse:
             bid = m.group(0).upper()
             booking = get_booking(bid)
             if booking:
-                update_booking(bid, payment_status="paid_upi", needs_review=False,
-                               advance_paid_paise=booking["gross_amount_paise"], balance_due_paise=0)
-                resolve_reviews_for_booking(bid)
+                _PENDING_ADMIN["admin"] = {"action": "approve", "booking_id": bid}
                 return CopilotResponse(
                     transcript=text,
                     intent=VendorIntent.UNKNOWN,
-                    status="confirmed",
-                    reply_hinglish=f"Admin verified: {bid} payment approved (paid_upi). Ledger & vendor payout updated.",
-                    data=get_booking(bid),
+                    status="needs_confirm",
+                    reply_hinglish=f"Confirm approve payment for {bid}? Say 'confirm' or 'haan kar do'.",
+                    data={"action": "approve", "booking_id": bid},
                 )
         return CopilotResponse(
             transcript=text,
@@ -430,16 +574,20 @@ def handle_admin_command(text: str) -> CopilotResponse:
             affected = [b["booking_id"] for b in bookings
                         if b["activity_code"] == act_code and b["date"] == d
                         and (slot is None or b["slot_time"] == slot)]
-            for bid in affected:
-                update_booking(bid, needs_review=True)
-            _enqueue_review("admin", None, "weather_reschedule",
-                            f"Slot cancelled: {act_code} {slot} on {d}. Affected: {affected}")
+            _PENDING_ADMIN["admin"] = {"action": "cancel_slot", "activity_code": act_code, "slot_time": slot, "date": d}
+            return CopilotResponse(
+                transcript=text,
+                intent=VendorIntent.UNKNOWN,
+                status="needs_confirm",
+                reply_hinglish=f"Confirm cancel slot {act_code} {slot} on {d} ({len(affected)} affected)? Say 'confirm'.",
+                data={"action": "cancel_slot", "affected_bookings": affected},
+            )
         return CopilotResponse(
             transcript=text,
             intent=VendorIntent.UNKNOWN,
-            status="info",
-            reply_hinglish=f"Slot cancelled: {len(affected)} bookings flagged for mass reschedule/refund.",
-            data={"affected_bookings": affected},
+            status="blocked",
+            reply_hinglish="Activity code missing.",
+            data=None,
         )
 
     gross = sum(b["gross_amount_paise"] for b in bookings)

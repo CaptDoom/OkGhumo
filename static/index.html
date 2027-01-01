@@ -60,12 +60,27 @@ async function apiForm(path, form) {
 function money(p){ return '₹'+(p/100).toLocaleString('en-IN'); }
 function fmtDate(iso){ if(!iso) return ''; const d=new Date(iso+'T00:00:00'); const m=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']; return d.getDate()+' '+m[d.getMonth()]; }
 
+async function doLogin() {
+  try {
+    await api('/api/auth/login', {method:'POST', body: JSON.stringify({username: document.getElementById('lu').value, password: document.getElementById('lp').value})});
+    location.reload();
+  } catch(e){ document.getElementById('lerr').textContent = e.message; }
+}
+
 async function init() {
   try {
     let me; try { me = await api('/api/auth/me'); } catch(e){ me=null; }
     if (!me || !me.user) {
-      await api('/api/auth/login', {method:'POST', body: JSON.stringify({username:'admin', password:'admin123'})});
-      me = await api('/api/auth/me');
+      // show login form
+      document.getElementById('content').innerHTML = `
+        <div class="max-w-sm mx-auto mt-10 bg-white rounded-2xl border p-6 shadow-sm">
+          <h2 class="text-lg font-bold mb-4">Sign in</h2>
+          <input id="lu" placeholder="Username" class="w-full border rounded-xl px-3 py-2 mb-2" />
+          <input id="lp" type="password" placeholder="Password" class="w-full border rounded-xl px-3 py-2 mb-3" />
+          <button onclick="doLogin()" class="w-full min-h-[44px] rounded-full bg-red-600 text-white">Login</button>
+          <div id="lerr" class="text-sm text-red-600 mt-2"></div>
+        </div>`;
+      return;
     }
     user = me.user;
   } catch(e) {
@@ -89,10 +104,10 @@ function renderNav() {
 async function loadAll() {
   try {
     const [a,b,r,s,v] = await Promise.all([
-      api('/api/activities?vendor_id=V_RISH_01'),
-      api('/api/bookings?vendor_id=V_RISH_01'),
-      api('/api/human-review?vendor_id=V_RISH_01'),
-      api('/api/settlements?vendor_id=V_RISH_01'),
+      api('/api/activities?vendor_id=' + (user?.vendor_id || '')),
+      api('/api/bookings?vendor_id=' + (user?.vendor_id || '')),
+      api('/api/human-review?vendor_id=' + (user?.vendor_id || '')),
+      api('/api/settlements?vendor_id=' + (user?.vendor_id || '')),
       api('/api/vendors'),
     ]);
     state.activities = a.activities||[];
@@ -368,7 +383,7 @@ async function checkBooking() {
   state.loading = true;
   renderContent();
   try {
-    const d = await api('/api/copilot/text', {method:'POST', body: JSON.stringify({message: state.text, vendor_id:'V_RISH_01'})});
+    const d = await api('/api/copilot/text', {method:'POST', body: JSON.stringify({message: state.text, vendor_id: user?.vendor_id})});
     state.draft = d.data || null;
     state.reply = d.reply_hinglish || '';
     state.key = 'idem-'+Date.now()+'-'+Math.random().toString(36).slice(2);
@@ -380,7 +395,7 @@ async function checkBooking() {
 async function confirmBooking() {
   if (!state.draft) return;
   try {
-    const d = await api('/api/bookings/confirm', {method:'POST', body: JSON.stringify({draft: {...state.draft, vendor_id:'V_RISH_01'}, idempotency_key: state.key})});
+    const d = await api('/api/bookings/confirm', {method:'POST', body: JSON.stringify({draft: {...state.draft, vendor_id: user?.vendor_id}, idempotency_key: state.key})});
     state.reply = 'Saved '+d.booking.booking_id+'. Payment proof pending.';
     state.draft = null;
     await loadAll(); renderContent();
@@ -401,7 +416,7 @@ async function sendChat() {
   const m = inp.value.trim(); if(!m) return;
   state.messages.push({role:'user', content:m}); inp.value=''; renderContent();
   try {
-    const r = await api('/api/copilot/text', {method:'POST', body: JSON.stringify({message:m, vendor_id:'V_RISH_01'})});
+    const r = await api('/api/copilot/text', {method:'POST', body: JSON.stringify({message:m, vendor_id: user?.vendor_id})});
     state.messages.push({role:'assistant', content: r.reply_hinglish||JSON.stringify(r)});
   } catch(e){ state.messages.push({role:'assistant', content:'Error: '+e.message}); }
   renderContent();
@@ -414,7 +429,7 @@ async function sendAI() {
   const inp = document.getElementById('aiInput'); const m = inp.value.trim(); if(!m) return;
   state.aiMessages.push({role:'user', content:m}); inp.value=''; state.aiLoading=true; renderContent();
   try {
-    const r = await api('/api/ai/chat', {method:'POST', body: JSON.stringify({message:m, vendor_id:'V_RISH_01'})});
+    const r = await api('/api/ai/chat', {method:'POST', body: JSON.stringify({message:m, vendor_id: user?.vendor_id})});
     state.aiMessages.push({role:'assistant', content: r.reply||JSON.stringify(r), steps: r.steps});
   } catch(e){ state.aiError=e.message; }
   state.aiLoading=false; renderContent();

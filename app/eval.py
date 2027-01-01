@@ -100,7 +100,7 @@ def main():
     # 8. Video send gate
     v1 = handle_vendor_command("V_RISH_01", f"send video {pending_b['booking_id']}") if pending_b else None
     v2 = handle_vendor_command("V_RISH_01", f"send video {paid_b['booking_id']}") if paid_b else None
-    ok = (v1 is not None and v1.status == "blocked" and v2 is not None and v2.status == "confirmed")
+    ok = (v1 is not None and v1.status == "blocked" and v2 is not None and v2.status in ("confirmed", "queued"))
     cases.append(("video send gate", ok, f"{v1.status if v1 else None}/{v2.status if v2 else None}"))
 
     # 9. Unknown query -> needs_human + review queued

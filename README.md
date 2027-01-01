@@ -1,6 +1,6 @@
 # OkGhumo Co-Pilot
 
-FastAPI + SQLite backend with a Next.js (App Router) frontend.
+FastAPI + SQLite backend with a single-file HTML dashboard (static/index.html).
 
 ## Run
 
@@ -14,7 +14,7 @@ Windows:
 powershell -ExecutionPolicy Bypass -File start.ps1
 ```
 
-Dashboard: http://localhost:8000
+Backend: http://localhost:8000  Frontend: http://localhost:3000
 
 Demo login: `vendor` / `vendor123` or `admin` / `admin123`.
 

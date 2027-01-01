@@ -1,10 +1,13 @@
-import hashlib
+import bcrypt
 import json
 import os
 import secrets
 import sqlite3
 import threading
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Kolkata")
 
 DB_PATH = os.getenv("OKGHUMO_DB_PATH", "okghumo.db")
 UPLOAD_DIR = os.getenv("OKGHUMO_UPLOAD_DIR", "var/uploads")
@@ -154,7 +157,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 
 
 def _now():
-    return datetime.now().isoformat(timespec="seconds")
+    return datetime.now(TZ).isoformat(timespec="seconds")
 
 
 def _bool(v):
@@ -169,6 +172,7 @@ def _activity_row_to_dict(row):
     d["mrp_inr"] = d["mrp_paise"] // 100
     d["discounted_inr"] = d["discounted_paise"] // 100
     d["b2b_inr"] = d["b2b_paise"] // 100
+    d["prices_verified"] = False
     return d
 
 
@@ -224,7 +228,7 @@ def init_db():
 
 
 def _hash_password(password):
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
 def _seed_users(conn):
@@ -237,22 +241,39 @@ def _seed_users(conn):
         "INSERT INTO users (username,password_hash,role,vendor_id,created_at) VALUES (?,?,?,?,?)",
         ("vendor", _hash_password("vendor123"), "vendor", "V_RISH_01", now),
     )
+    conn.execute(
+        "INSERT INTO users (username,password_hash,role,vendor_id,created_at) VALUES (?,?,?,?,?)",
+        ("vendor_bir", _hash_password("vendor123"), "vendor", "V_BIR_01", now),
+    )
+    conn.execute(
+        "INSERT INTO users (username,password_hash,role,vendor_id,created_at) VALUES (?,?,?,?,?)",
+        ("vendor_bungee", _hash_password("vendor123"), "vendor", "V_BUNG_01", now),
+    )
 
 
 def _seed(conn):
     now = _now()
-    conn.execute(
-        """INSERT INTO vendors (vendor_id,name,cities,primary_color,secondary_color,
-           gst_doc_uploaded,pan_doc_uploaded,status,created_at)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        ("V_RISH_01", "River Rocks Adventure", json.dumps(["Rishikesh"]),
-         "#008F7A", "#00A884", 1, 1, "Active", now),
-    )
+    vendors = [
+        ("V_RISH_01", "Demo Rafting Co.", ["Rishikesh"], "#D7192D", "#8E0E1C"),
+        ("V_BIR_01", "Skyline Paragliding", ["Bir"], "#D7192D", "#8E0E1C"),
+        ("V_BUNG_01", "Demo Bungee Co.", ["Rishikesh"], "#D7192D", "#8E0E1C"),
+    ]
+    for vid, name, cities, pc, sc in vendors:
+        conn.execute(
+            """INSERT INTO vendors (vendor_id,name,cities,primary_color,secondary_color,
+               gst_doc_uploaded,pan_doc_uploaded,status,created_at)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (vid, name, json.dumps(cities), pc, sc, 1, 1, "Active", now),
+        )
     activities = [
         ("RAFT_12KM", "V_RISH_01", "12 km Rafting (Brahmpuri)", 80000, 60000, 50000, 0.05, 0.15, 0.30, 24, 14, 110, "Tapovan Office", "Brahmpuri Ghat", ["09:00", "11:00", "13:30", "15:30"], "https://example.com/videos/raft12.mp4"),
         ("RAFT_16KM", "V_RISH_01", "16 km Rafting (Shivpuri)", 120000, 100000, 85000, 0.05, 0.15, 0.30, 24, 16, 110, "Tapovan Office", "Shivpuri Beach", ["09:00", "10:00", "13:00", "15:00"], "https://example.com/videos/raft16.mp4"),
         ("BUNGEE_117M", "V_RISH_01", "117M Extreme Bungee", 400000, 350000, 300000, 0.18, 0.12, 0.50, 10, 12, 110, "Tapovan Hub", "Mohanchatti Jump Tower", ["09:30", "11:30", "14:00"], "https://example.com/videos/bungee.mp4"),
         ("GIANT_SWING", "V_RISH_01", "Giant Swing", 400000, 350000, 300000, 0.18, 0.12, 0.50, 8, 12, 110, "Tapovan Hub", "Mohanchatti Jump Tower", ["10:00", "12:00", "14:30"], "https://example.com/videos/swing.mp4"),
+        ("PARA_GLIDE", "V_BIR_01", "Paragliding (Bir)", 350000, 300000, 260000, 0.18, 0.10, 0.40, 6, 12, 90, "Solang Base", "Solang Landing", ["09:00", "11:00", "13:00"], "https://example.com/videos/para.mp4"),
+        ("SKI_BEGINNER", "V_BIR_01", "Skiing Beginner", 250000, 220000, 180000, 0.12, 0.10, 0.50, 8, 8, 100, "Manali Mall", "Solang Slopes", ["10:00", "12:00", "14:00"], "https://example.com/videos/ski.mp4"),
+        ("BUNGEE_83M", "V_BUNG_01", "83M Bungee", 250000, 220000, 180000, 0.18, 0.12, 0.50, 4, 12, 100, "Bungee Office", "Bungee Tower", ["09:30", "12:30"], "https://example.com/videos/bungee83.mp4"),
+        ("GIANT_SWING_2", "V_BUNG_01", "Giant Swing", 200000, 180000, 150000, 0.18, 0.12, 0.40, 2, 10, 90, "Bungee Office", "Bungee Tower", ["10:00", "11:30", "15:00"], "https://example.com/videos/swing2.mp4"),
     ]
     for a in activities:
         conn.execute(
@@ -262,8 +283,7 @@ def _seed(conn):
                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], json.dumps(a[14]), "Active", a[15]),
         )
-    # Seed two bookings (paise)
-    today = date.today().isoformat()
+    today = datetime.now(TZ).date().isoformat()
     conn.execute(
         """INSERT INTO bookings (booking_id,ticket_id,vendor_id,activity_code,date,slot_time,pax_count,
            customer_name,agent_name,pricing_tier,base_amount_paise,discount_paise,gst_paise,gross_amount_paise,
@@ -277,20 +297,6 @@ def _seed(conn):
         """INSERT INTO tickets (ticket_id,booking_id,vendor_id,customer_name,activity_code,date,slot_time,pax_count,pickup_location,spot_location,status)
            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         ("TKT-1001", "OKG-1001", "V_RISH_01", "Rohan Verma", "RAFT_16KM", today, "10:00", 6, "Tapovan Office", "Shivpuri Beach", "Active"),
-    )
-    conn.execute(
-        """INSERT INTO bookings (booking_id,ticket_id,vendor_id,activity_code,date,slot_time,pax_count,
-           customer_name,agent_name,pricing_tier,base_amount_paise,discount_paise,gst_paise,gross_amount_paise,
-           advance_pct,advance_paid_paise,balance_due_paise,agent_commission_paise,vendor_net_payout_paise,
-           payment_method,payment_status,video_sent,needs_review,created_at)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        ("OKG-1002", "TKT-1002", "V_RISH_01", "BUNGEE_117M", today, "11:30", 2, "Priya Nair", "Direct Walk-in", "Discounted",
-         700000, 0, 126000, 826000, 0.50, 826000, 0, 0, 826000, "CASH", "paid_cash", 0, 0, now),
-    )
-    conn.execute(
-        """INSERT INTO tickets (ticket_id,booking_id,vendor_id,customer_name,activity_code,date,slot_time,pax_count,pickup_location,spot_location,status)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        ("TKT-1002", "OKG-1002", "V_RISH_01", "Priya Nair", "BUNGEE_117M", today, "11:30", 2, "Tapovan Hub", "Mohanchatti Jump Tower", "Active"),
     )
 
 
@@ -309,11 +315,14 @@ def _seed_settings(conn):
 # ---------- auth ----------
 
 def hash_password(password):
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
 def verify_password(password, password_hash):
-    return hash_password(password) == password_hash
+    try:
+        return bcrypt.checkpw(password.encode("utf-8"), password_hash.encode("utf-8"))
+    except Exception:
+        return False
 
 
 def create_session(user_id):
@@ -395,10 +404,10 @@ def create_vendor(name, cities=None, gst_doc_uploaded=False, pan_doc_uploaded=Fa
     with _lock:
         conn = _connect()
         try:
-            count = conn.execute("SELECT COUNT(*) FROM vendors").fetchone()[0]
             slug_source = cities[0] if cities else name
             slug = "".join(ch for ch in str(slug_source).upper() if ch.isalnum())[:4] or "VEND"
-            vid = f"V_{slug}_{count + 1:02d}"
+            row = conn.execute("SELECT COUNT(*) FROM vendors WHERE vendor_id LIKE ?", (f"V_{slug}_%",)).fetchone()[0]
+            vid = f"V_{slug}_{row + 1:02d}"
             now = _now()
             conn.execute(
                 """INSERT INTO vendors (vendor_id,name,cities,primary_color,secondary_color,
@@ -585,10 +594,10 @@ def confirm_booking_transaction(record, idempotency_key, ticket, review=None):
             ).fetchone()[0]
             if record["pax_count"] > activity["max_slot_pax"] - int(booked):
                 raise ValueError("overbooking")
-            booking_count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
-            ticket_count = conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0]
-            record["booking_id"] = f"OKG-{1000 + booking_count + 1}"
-            record["ticket_id"] = f"TKT-{1000 + ticket_count + 1}"
+            bmax = conn.execute("SELECT COALESCE(MAX(CAST(substr(booking_id,5) AS INTEGER)),1000) FROM bookings").fetchone()[0]
+            tmax = conn.execute("SELECT COALESCE(MAX(CAST(substr(ticket_id,5) AS INTEGER)),1000) FROM tickets").fetchone()[0]
+            record["booking_id"] = f"OKG-{int(bmax or 1000) + 1}"
+            record["ticket_id"] = f"TKT-{int(tmax or 1000) + 1}"
             ticket["ticket_id"] = record["ticket_id"]
             ticket["booking_id"] = record["booking_id"]
             conn.execute(
@@ -621,7 +630,7 @@ def confirm_booking_transaction(record, idempotency_key, ticket, review=None):
             if review:
                 conn.execute(
                     "INSERT INTO human_review (review_id,vendor_id,booking_id,category,message,status,created_at) VALUES (?,?,?,?,?,?,?)",
-                    (f"REV-{1000 + conn.execute('SELECT COUNT(*) FROM human_review').fetchone()[0] + 1}", record["vendor_id"], record["booking_id"],
+                    (f"REV-{int(conn.execute('SELECT COALESCE(MAX(CAST(substr(review_id,5) AS INTEGER)),1000) FROM human_review').fetchone()[0] or 1000) + 1}", record["vendor_id"], record["booking_id"],
                      review["category"], review["message"], "open", _now()),
                 )
             conn.commit()
@@ -714,8 +723,8 @@ def create_review(vendor_id, booking_id, category, message, status="open"):
     with _lock:
         conn = _connect()
         try:
-            count = conn.execute("SELECT COUNT(*) FROM human_review").fetchone()[0]
-            rid = f"REV-{1000 + count + 1}"
+            row = conn.execute("SELECT COALESCE(MAX(CAST(substr(review_id,5) AS INTEGER)),1000) FROM human_review").fetchone()[0]
+            rid = f"REV-{int(row or 1000) + 1}"
             now = _now()
             conn.execute(
                 """INSERT INTO human_review (review_id,vendor_id,booking_id,category,message,status,created_at)
@@ -761,8 +770,8 @@ def create_enquiry(record):
     with _lock:
         conn = _connect()
         try:
-            count = conn.execute("SELECT COUNT(*) FROM enquiries").fetchone()[0]
-            eid = record.get("enquiry_id") or f"ENQ-{1000 + count + 1}"
+            row = conn.execute("SELECT COALESCE(MAX(CAST(substr(enquiry_id,5) AS INTEGER)),1000) FROM enquiries").fetchone()[0]
+            eid = record.get("enquiry_id") or f"ENQ-{int(row or 1000) + 1}"
             now = _now()
             conn.execute(
                 """INSERT INTO enquiries (enquiry_id,vendor_id,customer_name,customer_phone,group_size,activity_code,
@@ -832,10 +841,13 @@ def resolve_date(label=None):
     if not label:
         return date.today().isoformat()
     low = str(label).strip().lower()
+    today = datetime.now(TZ).date()
     if low in ("today", "aaj"):
-        return date.today().isoformat()
+        return today.isoformat()
     if low in ("tomorrow", "kal"):
-        return (date.today() + timedelta(days=1)).isoformat()
+        return (today + timedelta(days=1)).isoformat()
+    if low in ("parso", "parson"):
+        return (today + timedelta(days=2)).isoformat()
     try:
         d = date.fromisoformat(low)
         return d.isoformat()
@@ -875,7 +887,7 @@ def get_settlement_summary(vendor_id, target_date, period="daily", agent_name=No
         conn = _connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM bookings WHERE vendor_id=? AND date BETWEEN ? AND ?",
+                "SELECT * FROM bookings WHERE vendor_id=? AND date BETWEEN ? AND ? AND payment_status NOT IN ('rejected','cancelled')",
                 (vendor_id, start.isoformat(), target.isoformat()),
             ).fetchall()
             bs = [dict(r) for r in rows]
@@ -904,18 +916,17 @@ def next_booking_id():
     with _lock:
         conn = _connect()
         try:
-            count = conn.execute("SELECT COUNT(*) FROM bookings").fetchone()[0]
-            return f"OKG-{1000 + count + 1}"
+            row = conn.execute("SELECT COALESCE(MAX(CAST(substr(booking_id,5) AS INTEGER)),1000) FROM bookings").fetchone()[0]
+            return f"OKG-{int(row or 1000) + 1}"
         finally:
             conn.close()
-
 
 def next_ticket_id():
     with _lock:
         conn = _connect()
         try:
-            count = conn.execute("SELECT COUNT(*) FROM tickets").fetchone()[0]
-            return f"TKT-{1000 + count + 1}"
+            row = conn.execute("SELECT COALESCE(MAX(CAST(substr(ticket_id,5) AS INTEGER)),1000) FROM tickets").fetchone()[0]
+            return f"TKT-{int(row or 1000) + 1}"
         finally:
             conn.close()
 

@@ -20,6 +20,7 @@ TOOLS = [
     {"type": "function", "function": {"name": "approve_payment", "description": "Approve payment for a booking", "parameters": {"type": "object", "properties": {"booking_id": {"type": "string"}}, "required": ["booking_id"]}}},
     {"type": "function", "function": {"name": "reject_payment", "description": "Reject payment for a booking", "parameters": {"type": "object", "properties": {"booking_id": {"type": "string"}}, "required": ["booking_id"]}}},
     {"type": "function", "function": {"name": "send_video", "description": "Send safety video for a booking if eligible", "parameters": {"type": "object", "properties": {"booking_id": {"type": "string"}}, "required": ["booking_id"]}}},
+    {"type": "function", "function": {"name": "confirm_action", "description": "Execute a previously requested admin action after user confirmation", "parameters": {"type": "object", "properties": {"action": {"type": "string"}, "booking_id": {"type": "string"}, "activity_code": {"type": "string"}, "target_date": {"type": "string"}, "slot_time": {"type": "string"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "cancel_slot", "description": "Cancel a slot and flag affected bookings", "parameters": {"type": "object", "properties": {"activity_code": {"type": "string"}, "target_date": {"type": "string"}, "slot_time": {"type": "string"}}, "required": ["activity_code", "target_date", "slot_time"]}}},
     {"type": "function", "function": {"name": "get_settlement", "description": "Get settlement summary for a vendor/date", "parameters": {"type": "object", "properties": {"vendor_id": {"type": "string"}, "target_date": {"type": "string"}}, "required": ["vendor_id"]}}},
     {"type": "function", "function": {"name": "list_reviews", "description": "List open human review items", "parameters": {"type": "object", "properties": {"vendor_id": {"type": "string"}, "status": {"type": "string"}}, "required": []}}},
@@ -45,19 +46,14 @@ def _exec_tool(name: str, args: Dict[str, Any], context: Dict[str, Any]) -> Any:
         b = get_booking(args["booking_id"])
         if not b:
             return {"error": "not found"}
-        update_booking(args["booking_id"], payment_status="paid_upi", needs_review=False,
-                       advance_paid_paise=b["gross_amount_paise"], balance_due_paise=0)
-        resolve_reviews_for_booking(args["booking_id"])
-        return get_booking(args["booking_id"])
+        return {"status": "needs_confirm", "action": "approve_payment", "booking_id": args["booking_id"]}
     if name == "reject_payment":
         if not admin:
             return {"error": "admin only"}
         b = get_booking(args["booking_id"])
         if not b:
             return {"error": "not found"}
-        update_booking(args["booking_id"], payment_status="rejected", needs_review=True)
-        create_review(b["vendor_id"], args["booking_id"], "payment_proof", f"Payment rejected for {args['booking_id']}")
-        return get_booking(args["booking_id"])
+        return {"status": "needs_confirm", "action": "reject_payment", "booking_id": args["booking_id"]}
     if name == "send_video":
         b = get_booking(args["booking_id"])
         if not b or (not admin and b.get("vendor_id") != vid):
@@ -65,17 +61,47 @@ def _exec_tool(name: str, args: Dict[str, Any], context: Dict[str, Any]) -> Any:
         ok, msg = validate_video_send(b)
         if not ok:
             return {"error": msg}
+        creds = bool(os.getenv("VIDEO_API_KEY") or os.getenv("TWILIO_ACCOUNT_SID") or os.getenv("SENDGRID_API_KEY"))
+        if not creds:
+            return {"status": "queued (not sent)", "booking": b}
         update_booking(args["booking_id"], video_sent=True)
         return get_booking(args["booking_id"])
+    if name == "confirm_action":
+        action = args.get("action")
+        if action == "approve_payment":
+            bid = args.get("booking_id")
+            b = get_booking(bid)
+            if not b:
+                return {"error": "not found"}
+            update_booking(bid, payment_status="paid_upi", needs_review=False,
+                           advance_paid_paise=b["gross_amount_paise"], balance_due_paise=0)
+            resolve_reviews_for_booking(bid)
+            return get_booking(bid)
+        if action == "reject_payment":
+            bid = args.get("booking_id")
+            b = get_booking(bid)
+            if not b:
+                return {"error": "not found"}
+            update_booking(bid, payment_status="rejected", needs_review=True)
+            create_review(b["vendor_id"], bid, "payment_proof", f"Payment rejected for {bid}")
+            return get_booking(bid)
+        if action == "cancel_slot":
+            from .db import resolve_date
+            d = resolve_date(args.get("target_date") or "today")
+            affected = [b["booking_id"] for b in list_bookings()
+                        if b["activity_code"] == args.get("activity_code") and b["date"] == d and b["slot_time"] == args.get("slot_time")]
+            for bid in affected:
+                update_booking(bid, needs_review=True)
+            create_review("admin", None, "weather_reschedule", f"Slot cancelled: {args.get('activity_code')} {args.get('slot_time')} on {d}. Affected: {affected}")
+            return {"affected": affected, "date": d}
+        return {"error": "unknown action"}
     if name == "cancel_slot":
         from .db import resolve_date
         d = resolve_date(args["target_date"])
         affected = [b["booking_id"] for b in list_bookings()
                     if b["activity_code"] == args["activity_code"] and b["date"] == d and b["slot_time"] == args["slot_time"]]
-        for bid in affected:
-            update_booking(bid, needs_review=True)
-        create_review("admin", None, "weather_reschedule", f"Slot cancelled: {args['activity_code']} {args['slot_time']} on {d}. Affected: {affected}")
-        return {"affected": affected, "date": d}
+        return {"status": "needs_confirm", "action": "cancel_slot", "affected": affected, "date": d,
+                "activity_code": args["activity_code"], "slot_time": args["slot_time"]}
     if name == "get_settlement":
         v = args["vendor_id"]
         if not admin and v != vid:
@@ -89,7 +115,7 @@ def _exec_tool(name: str, args: Dict[str, Any], context: Dict[str, Any]) -> Any:
         from .db import list_reviews as lr
         return lr(vidf, args.get("status"))
     if name == "rag_search":
-        return retrieve(args["query"], args.get("top_k", 5))
+        return retrieve(args["query"], args.get("top_k", 5), vid if not admin else args.get("vendor_id"))
     if name == "list_activities":
         v = args.get("vendor_id") or (None if admin else vid)
         from .db import list_activities as la

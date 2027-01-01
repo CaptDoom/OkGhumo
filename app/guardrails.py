@@ -14,7 +14,7 @@ def validate_booking_command(cmd, vendor_id=None) -> Tuple[bool, str, dict]:
         return False, "Pax count missing ya invalid hai.", {}
     if not cmd.date_label:
         return False, "Date missing hai.", {}
-    if cmd.date_label.lower() not in ("today", "aaj", "tomorrow", "kal"):
+    if cmd.date_label.lower() not in ("today", "aaj", "tomorrow", "kal", "parso", "parson"):
         try:
             date.fromisoformat(cmd.date_label)
         except ValueError:

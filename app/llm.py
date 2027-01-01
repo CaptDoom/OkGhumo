@@ -27,8 +27,26 @@ def _available_providers():
     return out
 
 
-def get_provider_chain():
-    return _available_providers()
+def _selected_provider():
+    sel = os.getenv("LLM_PROVIDER")
+    try:
+        from .db import get_setting
+        s, _ = get_setting("provider", None)
+        if s and s not in ("offline_stub", None):
+            sel = s
+    except Exception:
+        pass
+    return sel
+
+
+def get_provider_chain(preferred: Optional[str] = None):
+    chain = _available_providers()
+    if preferred is None:
+        preferred = _selected_provider()
+    if preferred:
+        preferred = preferred.lower()
+        chain = [p for p in chain if p[0] == preferred] + [p for p in chain if p[0] != preferred]
+    return chain
 
 
 def chat_completion(messages: List[Dict[str, str]], model: Optional[str] = None,
@@ -37,7 +55,8 @@ def chat_completion(messages: List[Dict[str, str]], model: Optional[str] = None,
     """Try providers in order; return {provider, model, content, tool_calls, raw}."""
     from openai import OpenAI
     last_err = None
-    for name, base, key, default_model in get_provider_chain():
+    preferred = _selected_provider()
+    for name, base, key, default_model in get_provider_chain(preferred):
         m = model or os.getenv(f"{name.upper()}_MODEL") or default_model
         try:
             client = OpenAI(api_key=key, base_url=base, timeout=30.0)
@@ -73,7 +92,9 @@ def embed_text(text: str) -> List[float]:
     """Embed using available provider; Ollama nomic-embed-text by default."""
     from openai import OpenAI
     # prefer openai, then gemini, then ollama
-    chain = get_provider_chain()
+    preferred = os.getenv("EMBEDDING_PROVIDER") or _selected_provider()
+    # embedding provider may be stored separately? use env
+    chain = get_provider_chain(preferred)
     # move ollama last for embeddings? nomic-embed-text is good; try ollama first if no openai
     for name, base, key, default_model in chain:
         model = None
@@ -82,7 +103,7 @@ def embed_text(text: str) -> List[float]:
         elif name == "gemini":
             model = "text-embedding-004"
         elif name == "ollama":
-            model = "nomic-embed-text:latest"
+            model = os.getenv("OLLAMA_EMBED_MODEL") or "nomic-embed-text:latest"
         else:
             continue
         try:

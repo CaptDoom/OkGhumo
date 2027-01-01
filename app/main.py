@@ -9,7 +9,7 @@ import json
 import secrets
 from typing import Optional, List
 
-from fastapi import FastAPI, Form, File, UploadFile, HTTPException, Request, Response
+from fastapi import FastAPI, Form, File, UploadFile, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -83,16 +83,40 @@ class LoginRequest(BaseModel):
     password: str
 
 
+_LOGIN_ATTEMPTS = {}
+
+def _rate_limit_login(key):
+    import time
+    now = time.time()
+    window = 300
+    max_attempts = 5
+    attempts = [t for t in _LOGIN_ATTEMPTS.get(key, []) if now - t < window]
+    if len(attempts) >= max_attempts:
+        return False
+    return True
+
+def _record_login_attempt(key, success):
+    import time
+    if success:
+        _LOGIN_ATTEMPTS.pop(key, None)
+        return
+    _LOGIN_ATTEMPTS.setdefault(key, []).append(time.time())
+
 @app.post("/api/auth/login")
-def login(req: LoginRequest, response: Response):
+def login(req: LoginRequest, request: Request, response: Response):
     from .db import _connect
+    key = (request.client.host if request.client else "") + ":" + req.username
+    if not _rate_limit_login(key):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try later.")
     conn = _connect()
     try:
         row = conn.execute("SELECT * FROM users WHERE username=?", (req.username,)).fetchone()
     finally:
         conn.close()
     if not row or not verify_password(req.password, row["password_hash"]):
+        _record_login_attempt(key, False)
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    _record_login_attempt(key, True)
     sid = create_session(row["id"])
     response.set_cookie("session_id", sid, httponly=True, samesite="lax", max_age=7 * 24 * 3600)
     return {"user": {"id": row["id"], "username": row["username"], "role": row["role"], "vendor_id": row["vendor_id"]}}
@@ -394,6 +418,9 @@ async def api_send_video(request: Request, booking_id: str):
     ok, msg = validate_video_send(b)
     if not ok:
         raise HTTPException(status_code=400, detail=msg)
+    creds = bool(os.getenv("VIDEO_API_KEY") or os.getenv("TWILIO_ACCOUNT_SID") or os.getenv("SENDGRID_API_KEY"))
+    if not creds:
+        return {"status": "queued (not sent)", "booking": b}
     update_booking(booking_id, video_sent=True)
     b = get_booking(booking_id)
     await broadcast({"type": "video_sent", "vendor_id": b["vendor_id"], "payload": b})
@@ -450,7 +477,7 @@ def api_overview(request: Request, vendor_id: Optional[str] = None):
     today_rows = [b for b in bookings if b["date"] == today]
     return {
         "total_bookings": len(bookings),
-        "total_revenue_paise": sum(b["gross_amount_paise"] for b in bookings),
+        "total_revenue_paise": sum(b["gross_amount_paise"] for b in bookings if b.get("payment_status") not in ("rejected", "cancelled")),
         "active_vendors": len([v for v in vendors if v and v.get("status") == "Active"]),
         "today_tickets": len([t for t in list_tickets(vid) if t["date"] == today]),
         "pending_proof_count": len([b for b in bookings if b["payment_status"] == "pending_proof"]),
@@ -483,6 +510,27 @@ async def api_resolve_review(request: Request, review_id: str):
     await broadcast({"type": "review_resolved", "vendor_id": item.get("vendor_id"), "payload": item})
     return {"status": "resolved", "item": item}
 
+
+@app.post("/api/enquiries")
+async def api_create_enquiry(request: Request):
+    user = current_user(request)
+    body = await request.json()
+    vid = body.get("vendor_id") or user.get("vendor_id")
+    if user["role"] != "admin" and vid != user.get("vendor_id"):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    from .db import create_enquiry
+    rec = {
+        "vendor_id": vid,
+        "customer_name": body.get("customer_name", ""),
+        "customer_phone": body.get("customer_phone"),
+        "group_size": body.get("group_size", 0),
+        "activity_code": body.get("activity_code"),
+        "date": body.get("date"),
+        "slot_time": body.get("slot_time"),
+    }
+    item = create_enquiry(rec)
+    await broadcast({"type": "enquiry_created", "vendor_id": vid, "payload": item})
+    return item
 
 @app.get("/api/enquiries")
 def api_list_enquiries(request: Request, vendor_id: Optional[str] = None):
@@ -546,45 +594,6 @@ def api_test_provider(request: Request, provider: str = Form(...), model_id: str
     return {"status": "ok", "provider": provider, "model_id": model_id}
 
 
-# ---------- master-prompt compatibility (unauth demo endpoints) ----------
-
-@app.post("/copilot/text", response_model=CopilotResponse)
-async def copilot_text_legacy(vendor_id: str = Form("V_RISH_01"), message: str = Form(...)):
-    vid = vendor_id or "V_RISH_01"
-    if vid == "admin":
-        resp = handle_admin_command(message)
-    else:
-        resp = handle_vendor_command(vid, message)
-    return resp
-
-
-@app.post("/copilot/voice-note", response_model=CopilotResponse)
-async def copilot_voice_legacy(vendor_id: str = Form("V_RISH_01"), audio: UploadFile = File(...)):
-    vid = vendor_id or "V_RISH_01"
-    content = await audio.read()
-    transcript = transcribe_audio_bytes(audio.filename or "note.webm", content)
-    demo_mode = os.getenv("DEMO_MODE", "false").lower() == "true"
-    if not transcript and not demo_mode:
-        raise HTTPException(status_code=400, detail="Transcription failed")
-    if vid == "admin":
-        resp = handle_admin_command(transcript)
-    else:
-        resp = handle_vendor_command(vid, transcript)
-    if demo_mode and transcript == "Bhai kal 10 baje 4 log 16km rafting ke add kar do, payment screenshot bhej raha hoon":
-        resp.demo_transcript = True
-    return resp
-
-
-@app.get("/okghumo/bookings")
-def okghumo_bookings():
-    return {"bookings": list_bookings()}
-
-
-@app.get("/okghumo/settlements/{vendor_id}")
-def okghumo_settlements(vendor_id: str, target_date: str = "today"):
-    return get_settlement_summary(vendor_id, target_date)
-
-
 # ---------- ai / rag / agents ----------
 
 class AiChatRequest(BaseModel):
@@ -638,8 +647,9 @@ async def api_ai_voice(request: Request, audio: UploadFile = File(...), vendor_i
 
 @app.get("/api/rag/documents")
 def api_rag_docs(request: Request):
-    current_user(request)
-    return {"documents": list_documents()}
+    user = current_user(request)
+    vid = None if user["role"] == "admin" else user.get("vendor_id")
+    return {"documents": list_documents(vid)}
 
 
 @app.post("/api/rag/ingest")
@@ -650,19 +660,20 @@ async def api_rag_ingest(request: Request):
     content = body.get("content") or ""
     if not content.strip():
         raise HTTPException(status_code=400, detail="content required")
-    res = ingest_document(title, content, body.get("source", "manual"))
+    res = ingest_document(title, content, body.get("source", "manual"), user.get("vendor_id"))
     await broadcast({"type": "rag_ingested", "vendor_id": user.get("vendor_id"), "payload": res})
     return res
 
 
 @app.post("/api/rag/query")
 async def api_rag_query(request: Request):
-    current_user(request)
+    user = current_user(request)
     body = await request.json()
     q = body.get("query") or ""
     if not q.strip():
         raise HTTPException(status_code=400, detail="query required")
-    hits = retrieve(q, body.get("top_k", 5))
+    vid = None if user["role"] == "admin" else user.get("vendor_id")
+    hits = retrieve(q, body.get("top_k", 5), vid)
     # generate answer with context
     context = "\n---\n".join(h["content"] for h in hits)
     try:
@@ -680,9 +691,90 @@ async def api_rag_query(request: Request):
 
 @app.delete("/api/rag/documents/{doc_id}")
 async def api_rag_delete(request: Request, doc_id: str):
-    current_user(request)
-    delete_document(doc_id)
+    user = current_user(request)
+    vid = None if user["role"] == "admin" else user.get("vendor_id")
+    ok = delete_document(doc_id, vid)
+    if not ok:
+        raise HTTPException(status_code=403, detail="Forbidden")
     return {"status": "deleted", "doc_id": doc_id}
+
+
+# ---------- websocket assistant ----------
+
+@app.websocket("/ws/assistant")
+async def ws_assistant(websocket: WebSocket):
+    await websocket.accept()
+    # auth via cookie
+    sid = websocket.cookies.get("session_id")
+    from .db import get_session
+    sess = get_session(sid)
+    if not sess:
+        await websocket.send_json({"type": "error", "detail": "Not authenticated"})
+        await websocket.close(code=4401)
+        return
+    user = sess["user"]
+    vendor_id = user.get("vendor_id")
+    vendor_override = None
+    try:
+        while True:
+            data = await websocket.receive_json()
+            kind = data.get("type")
+            if kind == "init":
+                vendor_override = data.get("vendor_id") if user["role"] == "admin" else None
+                await websocket.send_json({"type": "ready", "user": {"id": user["id"], "role": user["role"], "vendor_id": vendor_id}})
+                continue
+            if kind == "text":
+                msg = data.get("message") or ""
+                vid = vendor_id
+                if user["role"] == "admin" and (vendor_override or data.get("vendor_id")):
+                    vid = vendor_override or data.get("vendor_id")
+                if user["role"] == "admin" and vid in (None, "", "admin"):
+                    resp = handle_admin_command(msg)
+                else:
+                    resp = handle_vendor_command(vid, msg)
+                await websocket.send_json({"type": "reply", "payload": resp.model_dump()})
+                try:
+                    await broadcast({"type": "copilot", "vendor_id": vid, "payload": resp.model_dump()})
+                except Exception:
+                    pass
+                continue
+            if kind == "audio":
+                import base64
+                b64 = data.get("data") or ""
+                try:
+                    content = base64.b64decode(b64)
+                except Exception:
+                    await websocket.send_json({"type": "error", "detail": "bad audio"})
+                    continue
+                transcript = transcribe_audio_bytes(data.get("filename") or "note.webm", content)
+                demo_mode = os.getenv("DEMO_MODE", "false").lower() == "true"
+                if not transcript and not demo_mode:
+                    await websocket.send_json({"type": "error", "detail": "Transcription failed"})
+                    continue
+                vid = vendor_id
+                if user["role"] == "admin" and (vendor_override or data.get("vendor_id")):
+                    vid = vendor_override or data.get("vendor_id")
+                if user["role"] == "admin" and vid in (None, "", "admin"):
+                    resp = handle_admin_command(transcript)
+                else:
+                    resp = handle_vendor_command(vid, transcript)
+                if demo_mode and transcript == "Bhai kal 10 baje 4 log 16km rafting ke add kar do, payment screenshot bhej raha hoon":
+                    resp.demo_transcript = True
+                await websocket.send_json({"type": "transcript", "text": transcript, "demo": resp.demo_transcript})
+                await websocket.send_json({"type": "reply", "payload": resp.model_dump()})
+                continue
+            if kind == "confirm_booking":
+                # delegate to REST logic? Just acknowledge
+                await websocket.send_json({"type": "info", "detail": "Use REST /api/bookings/confirm"})
+                continue
+            await websocket.send_json({"type": "error", "detail": "unknown type"})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        try:
+            await websocket.send_json({"type": "error", "detail": str(e)})
+        except Exception:
+            pass
 
 
 # ---------- sse ----------
